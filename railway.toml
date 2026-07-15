@@ -1,0 +1,30 @@
+# Railway build/deploy configuration.
+#
+# Why this file exists: Railway's Nixpacks builder can auto-detect a Python
+# project (it sees pyproject.toml + uv.lock and knows to run `uv sync`), but
+# it has no way to guess two things specific to this app:
+#
+#   1. The start command — app/main.py is not at the project root, so
+#      Nixpacks' default "find main.py and run it" heuristic doesn't apply.
+#      We need uvicorn pointed at `app.main:app`, bound to 0.0.0.0 and to
+#      whatever port Railway injects via the $PORT env var (Railway assigns
+#      this dynamically per deploy — it is NOT the same as MYSQL_PORT).
+#   2. Migrations must run before the new code starts serving traffic, on
+#      every deploy — not as a manual, easy-to-forget step. `alembic upgrade
+#      head` is idempotent (a no-op if already at head), so chaining it in
+#      front of the start command is safe on every restart/redeploy.
+#
+# This same file is used by both the production and development Railway
+# environments described in DEPLOYMENT.md — only the environment *variables*
+# differ between them, not this build/start configuration.
+
+[build]
+builder = "NIXPACKS"
+buildCommand = "uv sync --frozen"
+
+[deploy]
+startCommand = "uv run alembic upgrade head && uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+healthcheckPath = "/health"
+healthcheckTimeout = 100
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3
