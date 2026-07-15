@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.products import router as products_router
+from app.core.cache import close_redis
 from app.core.config import get_settings
 from app.core.database import engine
 from app.exceptions.handlers import register_exception_handlers
@@ -47,10 +48,17 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     in Step 8's throwaway scripts, when we didn't call this, is exactly
     what proper shutdown handling here avoids in the real running app).
     """
-    logger.info("Starting %s v%s (debug=%s)", settings.app_name, settings.app_version, settings.debug)
+    logger.info(
+        "Starting %s v%s (debug=%s, cache_enabled=%s)",
+        settings.app_name,
+        settings.app_version,
+        settings.debug,
+        settings.cache_enabled,
+    )
     yield
     logger.info("Shutting down %s - disposing database connection pool", settings.app_name)
     await engine.dispose()
+    await close_redis()
 
 
 def create_app() -> FastAPI:

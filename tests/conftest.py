@@ -45,6 +45,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.core.cache import get_redis
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.main import create_app
@@ -149,6 +150,17 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
         yield db_session
 
     app.dependency_overrides[get_db] = _override_get_db
+
+    # Also override `get_redis` to always return None, regardless of
+    # CACHE_ENABLED/REDIS_URL in the environment running these tests. This
+    # keeps the suite fast and deterministic (no dependency on a real Redis
+    # being reachable) and exercises the same DB-only code path
+    # ProductService falls back to whenever caching is unavailable — see
+    # api/dependencies.get_product_cache and core/cache.get_redis.
+    async def _override_get_redis() -> None:
+        return None
+
+    app.dependency_overrides[get_redis] = _override_get_redis
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
