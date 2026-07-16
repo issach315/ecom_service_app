@@ -40,9 +40,12 @@ dependencies are not "called fresh every time they're referenced," they're
 """
 
 from fastapi import Depends
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.cache import get_redis
 from app.core.database import get_db
+from app.repositories.product_cache import ProductCache
 from app.repositories.product_repository import ProductRepository
 from app.services.product_service import ProductService
 
@@ -52,8 +55,21 @@ def get_product_repository(session: AsyncSession = Depends(get_db)) -> ProductRe
     return ProductRepository(session)
 
 
+def get_product_cache(redis_client: Redis | None = Depends(get_redis)) -> ProductCache | None:
+    """
+    Build a `ProductCache` bound to the shared Redis client, or `None` when
+    `redis_client` itself is `None` — i.e. caching is disabled
+    (`CACHE_ENABLED=false`) or the dependency has been overridden (tests).
+    `ProductService` treats a `None` cache as "run in DB-only mode".
+    """
+    if redis_client is None:
+        return None
+    return ProductCache(redis_client)
+
+
 def get_product_service(
     repository: ProductRepository = Depends(get_product_repository),
+    cache: ProductCache | None = Depends(get_product_cache),
 ) -> ProductService:
-    """Build a `ProductService` bound to this request's repository."""
-    return ProductService(repository)
+    """Build a `ProductService` bound to this request's repository and (optional) cache."""
+    return ProductService(repository, cache)

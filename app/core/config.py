@@ -78,6 +78,18 @@ class Settings(BaseSettings):
     db_pool_recycle_seconds: int = 1800  # Recycle connections before MySQL's own idle timeout closes them.
     db_echo_sql: bool = False  # If True, SQLAlchemy logs every SQL statement — useful in dev, noisy in prod.
 
+    # --- Redis / caching ---------------------------------------------------
+    # `cache_enabled` is a single kill switch: set CACHE_ENABLED=false in any
+    # environment without a reachable Redis (or to rule caching in/out while
+    # debugging) and the app falls back to hitting MySQL for every request,
+    # with no code changes. Even when enabled, every cache operation is
+    # fail-open (see repositories/product_cache.py) — a Redis outage
+    # degrades performance, it never turns into a 500.
+    cache_enabled: bool = True
+    redis_url: str = "redis://localhost:6379/1"
+    cache_product_ttl_seconds: int = 300  # Single-product cache entries: 5 minutes.
+    cache_list_ttl_seconds: int = 60  # List/search pages: shorter, since they're cheaper to get "slightly stale" wrong on.
+
     # --- CORS --------------------------------------------------------------
     # A comma-separated string in .env (e.g. "http://localhost:3000,http://localhost:5173"),
     # parsed into a list by the computed field below.

@@ -29,8 +29,10 @@ from app.exceptions.custom_exceptions import (
     ProductNotFoundException,
 )
 from app.models.product import Product
+from app.repositories.product_cache import ProductCache
 from app.repositories.product_repository import ProductRepository
 from app.schemas.product_request import ProductCreateRequest, ProductFilterParams, ProductUpdateRequest
+from app.schemas.product_response import ProductResponse
 from app.utils.pagination import PaginationResult
 
 
@@ -47,8 +49,14 @@ class ProductService:
     (`get_by_sku`, `list_products`) instead.
     """
 
-    def __init__(self, repository: ProductRepository) -> None:
+    def __init__(self, repository: ProductRepository, cache: ProductCache | None = None) -> None:
         self.repository = repository
+        # `cache` is optional (None when CACHE_ENABLED=false, or in tests —
+        # see api/dependencies.get_product_cache): every cache-aware method
+        # below guards on `self.cache is not None` and falls through to
+        # `self.repository` unchanged when it's absent, so this class works
+        # identically with or without Redis.
+        self.cache = cache
 
     async def create_product(self, payload: ProductCreateRequest) -> Product:
         """
@@ -86,16 +94,52 @@ class ProductService:
         product = await self.repository.create(product)
         await self.repository.commit()
         await self.repository.refresh(product)
+
+        # A brand-new product can appear in any number of cached list/search
+        # pages (e.g. "all products in category X"), so every cached page
+        # needs to be treated as stale — see product_cache.py for why this
+        # is an O(1) version bump rather than hunting down affected keys.
+        if self.cache is not None:
+            await self.cache.bump_list_version()
+
         return product
 
     async def get_product(self, product_id: int) -> Product:
         """
-        Fetch a single active product by ID, or raise `ProductNotFoundException`.
+        Fetch a single active product by ID for READ purposes (cache-aside),
+        or raise `ProductNotFoundException`.
 
-        Centralizing the "not found -> raise" translation here (rather than
-        letting every caller check `if product is None` for itself) means
-        every route that needs a product by ID — get-by-id, update, delete —
-        gets identical 404 behavior for free by simply calling this method.
+        Checks the cache first; on a hit, returns a *transient* `Product`
+        built from the cached JSON — it is NOT attached to the current
+        SQLAlchemy session, so it must never be mutated or handed to
+        `repository.update()`/`repository.soft_delete()`. That's fine here
+        because this method's only two callers are the `GET /products/{id}`
+        route (read-only serialization) and `list_products` is separate —
+        `update_product`/`delete_product` deliberately use
+        `_get_tracked_product` instead, which always hits the database.
+
+        On a miss, falls through to `_get_tracked_product` and populates
+        the cache for next time before returning.
+        """
+        if self.cache is not None:
+            cached = await self.cache.get_product(product_id)
+            if cached is not None:
+                return Product(**cached)
+
+        product = await self._get_tracked_product(product_id)
+
+        if self.cache is not None:
+            await self.cache.set_product(product_id, ProductResponse.model_validate(product).model_dump(mode="json"))
+
+        return product
+
+    async def _get_tracked_product(self, product_id: int) -> Product:
+        """
+        Always hits the database; returns a live instance tracked by the
+        CURRENT session. Used wherever the caller needs to mutate and
+        persist the result — a cached, detached instance (as `get_product`
+        may return) would silently fail to save any changes, since it was
+        never `session.add()`-ed or loaded through this request's session.
         """
         product = await self.repository.get_by_id(product_id)
         if product is None:
@@ -104,16 +148,45 @@ class ProductService:
 
     async def list_products(self, filters: ProductFilterParams) -> PaginationResult[Product]:
         """
-        List/search/filter/sort/paginate products.
+        List/search/filter/sort/paginate products (cache-aside).
 
-        This method is almost a pure pass-through to the repository —
-        that's fine and expected. Not every service method needs business
-        logic; this one exists so routes never call the repository
-        directly (keeping the layering rule "routes only talk to services"
-        absolute, with no exceptions that would make the architecture
-        harder to reason about later).
+        Every distinct combination of filters/sort/page gets its own cache
+        entry (see `ProductCache.build_list_key`) — a plain pass-through to
+        the repository on a miss, same as before caching was added; the
+        only difference is populating/consulting the cache around it.
         """
-        return await self.repository.list_products(filters)
+        cache_key: str | None = None
+        if self.cache is not None:
+            cache_key = await self.cache.build_list_key(filters)
+            cached = await self.cache.get_list(cache_key)
+            if cached is not None:
+                return PaginationResult(
+                    items=[Product(**item) for item in cached["items"]],
+                    page=cached["page"],
+                    page_size=cached["page_size"],
+                    total_records=cached["total_records"],
+                    total_pages=cached["total_pages"],
+                    has_next=cached["has_next"],
+                    has_previous=cached["has_previous"],
+                )
+
+        result = await self.repository.list_products(filters)
+
+        if self.cache is not None:
+            await self.cache.set_list(
+                cache_key,
+                {
+                    "items": [ProductResponse.model_validate(p).model_dump(mode="json") for p in result.items],
+                    "page": result.page,
+                    "page_size": result.page_size,
+                    "total_records": result.total_records,
+                    "total_pages": result.total_pages,
+                    "has_next": result.has_next,
+                    "has_previous": result.has_previous,
+                },
+            )
+
+        return result
 
     async def update_product(self, product_id: int, payload: ProductUpdateRequest) -> Product:
         """
@@ -135,7 +208,10 @@ class ProductService:
              Pydantic's job), it's a "is this transition allowed given what
              we already know about this specific row" question.
         """
-        product = await self.get_product(product_id)  # raises ProductNotFoundException if missing
+        # `_get_tracked_product`, not `get_product`: this instance is about
+        # to be mutated and flushed, so it must be the live, session-tracked
+        # row from the database, never a cached/detached one.
+        product = await self._get_tracked_product(product_id)  # raises ProductNotFoundException if missing
 
         if product.status == ProductStatus.DISCONTINUED and payload.status != ProductStatus.DISCONTINUED:
             raise BusinessValidationException(
@@ -163,6 +239,15 @@ class ProductService:
         product = await self.repository.update(product)
         await self.repository.commit()
         await self.repository.refresh(product)
+
+        # The cached copy of this product (if any) now describes the OLD
+        # values, and the changed fields (category/brand/price/status, etc.)
+        # may move it in or out of any number of cached list pages — drop
+        # both rather than try to patch them in place (see product_cache.py).
+        if self.cache is not None:
+            await self.cache.invalidate_product(product_id)
+            await self.cache.bump_list_version()
+
         return product
 
     async def delete_product(self, product_id: int) -> None:
@@ -176,6 +261,10 @@ class ProductService:
         `ProductNotFoundException` (404) rather than silently "succeeding"
         on nothing.
         """
-        product = await self.get_product(product_id)
+        product = await self._get_tracked_product(product_id)
         await self.repository.soft_delete(product)
         await self.repository.commit()
+
+        if self.cache is not None:
+            await self.cache.invalidate_product(product_id)
+            await self.cache.bump_list_version()
