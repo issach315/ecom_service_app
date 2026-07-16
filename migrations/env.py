@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core.config import get_settings  # noqa: E402
 from app.models.base import Base  # noqa: E402
+from app.models.error_log import ErrorLog  # noqa: E402,F401  (import registers ErrorLog on Base.metadata)
 from app.models.product import Product  # noqa: E402,F401  (import registers Product on Base.metadata)
 
 # this is the Alembic Config object, which provides

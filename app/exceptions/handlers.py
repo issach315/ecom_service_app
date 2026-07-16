@@ -29,6 +29,7 @@ violations get their own 409 handling while every other DB error falls
 through to the generic 500 handler.
 """
 
+import json
 import logging
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -37,14 +38,57 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from app.core.error_broadcaster import broadcaster
 from app.exceptions.custom_exceptions import AppException
 from app.exceptions.error_response import ErrorResponse
+from app.repositories.error_log_repository import save_error_log
 
 # Module-level logger. Using `__name__` means log records are tagged with
 # "app.exceptions.handlers", so log output/filters can tell exactly which
 # module emitted a given line — far more useful than one undifferentiated
 # root logger for the whole app.
 logger = logging.getLogger(__name__)
+
+
+async def _record_error(*, request: Request, message: str, error_code: str, status_code: int) -> None:
+    """
+    Persist a real (bug/dependency-failure-class) error to `error_logs` and
+    push it to any dashboard tabs connected to the SSE stream (api/dashboard.py).
+
+    Only called from the three handlers below that already call
+    `logger.exception` — i.e. genuine 5xx/502 failures, never the expected
+    4xx business/validation exceptions handled elsewhere in this file, so
+    the dashboard stays a signal of "something is actually broken", not
+    every routine 404/409 a client happens to trigger.
+
+    Best-effort: this must never turn an already-failing request into a
+    worse one (e.g. a second, unhandled exception from within an exception
+    handler), so every failure here is caught and logged, never raised.
+    """
+    try:
+        error_log = await save_error_log(
+            method=request.method,
+            path=request.url.path,
+            status_code=status_code,
+            error_code=error_code,
+            message=message,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        await broadcaster.publish(
+            json.dumps(
+                {
+                    "id": error_log.id,
+                    "method": error_log.method,
+                    "path": error_log.path,
+                    "status_code": error_log.status_code,
+                    "error_code": error_log.error_code,
+                    "message": error_log.message,
+                    "created_at": error_log.created_at.isoformat(),
+                }
+            )
+        )
+    except Exception:
+        logger.exception("Failed to persist/broadcast error log entry")
 
 
 def _build_error_response(
@@ -168,9 +212,16 @@ async def storage_exception_handler(request: Request, exc: Exception) -> JSONRes
     server itself is broken).
     """
     logger.exception("Object storage error on %s", request.url.path)
+    message = "The image storage service is temporarily unavailable. Please try again later."
+    await _record_error(
+        request=request,
+        message=message,
+        error_code="IMAGE_STORAGE_ERROR",
+        status_code=status.HTTP_502_BAD_GATEWAY,
+    )
     return _build_error_response(
         request=request,
-        message="The image storage service is temporarily unavailable. Please try again later.",
+        message=message,
         error_code="IMAGE_STORAGE_ERROR",
         status_code=status.HTTP_502_BAD_GATEWAY,
     )
@@ -191,6 +242,16 @@ async def database_exception_handler(request: Request, exc: SQLAlchemyError) -> 
     just not shipped over the wire.
     """
     logger.exception("Unhandled database error on %s", request.url.path)
+    # Log the real exception text here (not the generic client-facing
+    # message) — same "never ship internals to the client, but keep them
+    # server-side for debugging" rule the module docstring above describes,
+    # now extended to the dashboard as well as the process logs.
+    await _record_error(
+        request=request,
+        message=f"SQLAlchemyError: {exc}",
+        error_code="DATABASE_ERROR",
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
     return _build_error_response(
         request=request,
         message="A database error occurred while processing your request",
@@ -212,6 +273,12 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
     reveal nothing internal to the client.
     """
     logger.exception("Unhandled exception on %s", request.url.path)
+    await _record_error(
+        request=request,
+        message=f"{type(exc).__name__}: {exc}",
+        error_code="INTERNAL_SERVER_ERROR",
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
     return _build_error_response(
         request=request,
         message="An unexpected error occurred. Please try again later.",

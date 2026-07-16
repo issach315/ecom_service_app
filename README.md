@@ -21,6 +21,7 @@ This project follows **layered architecture** (Presentation → Business → Per
 - [Searching](#searching)
 - [API Examples](#api-examples)
 - [Error Responses](#error-responses)
+- [Manually Triggering an Error (Testing the Dashboard)](#manually-triggering-an-error-testing-the-dashboard)
 - [Running Tests](#running-tests)
 
 ---
@@ -345,6 +346,70 @@ Every error, from every layer, returns the same envelope shape:
 | Database constraint conflict (race-condition duplicate, etc.) | 409 | `DATA_INTEGRITY_CONFLICT` |
 | Unexpected database error | 500 | `DATABASE_ERROR` |
 | Any other unhandled exception | 500 | `INTERNAL_SERVER_ERROR` |
+
+---
+
+## Manually Triggering an Error (Testing the Dashboard)
+
+The live error dashboard (`/dashboard`) only shows **5xx-class errors** — the
+ones `exceptions/handlers.py` treats as "something is actually broken"
+(`storage_exception_handler`, `database_exception_handler`,
+`global_exception_handler`). Expected 4xx business errors (product not
+found, duplicate SKU, validation) are still logged, but deliberately never
+recorded/broadcast to the dashboard — see `_record_error`'s docstring in
+`app/exceptions/handlers.py`. That means the ways to trigger an error differ
+depending on whether you want to see it on the dashboard or just check the
+JSON response shape.
+
+### 1. Fastest way: the built-in test route
+
+There's a route wired up in `app/main.py` for exactly this purpose:
+
+```bash
+curl http://localhost:8000/__temp_test_boom__
+```
+
+This raises a plain `RuntimeError`, which falls through to
+`global_exception_handler` (no more specific handler matches it) →
+`INTERNAL_SERVER_ERROR`, 500. It gets persisted to `error_logs` and pushed
+live to any open `/dashboard` tab via SSE. `include_in_schema=False` keeps
+it out of the OpenAPI docs since it's a dev/testing aid, not a real endpoint.
+
+### 2. Trigger a specific handler on purpose
+
+| Want to see... | How to trigger it | Ends up on dashboard? |
+|---|---|---|
+| `INTERNAL_SERVER_ERROR` (generic 500) | `GET /__temp_test_boom__`, or any unhandled exception | Yes |
+| `DATABASE_ERROR` (500) | Stop MySQL, then hit any DB-backed endpoint (e.g. `GET /api/v1/products`) | Yes |
+| `IMAGE_STORAGE_ERROR` (502) | Set bad bucket credentials in `.env` with `S3_ENABLED=true`, then upload a product image | Yes |
+| `PRODUCT_NOT_FOUND` (404) | `GET /api/v1/products/999999` | No (expected 4xx) |
+| `DUPLICATE_SKU` (409) | `POST` a product with an existing `sku` | No (expected 4xx) |
+| `VALIDATION_ERROR` (422) | `POST` a product with a missing/invalid field | No (expected 4xx) |
+| `DATA_INTEGRITY_CONFLICT` (409) | Two concurrent requests racing to insert the same unique `sku` | No (expected 4xx-equivalent) |
+
+### 3. Raise one from your own code
+
+Anywhere in the service/repository layer, just `raise` — no try/except
+needed at the call site, since `register_exception_handlers` (wired up once
+in `main.py`) catches it at the top level:
+
+```python
+from app.exceptions.custom_exceptions import BusinessValidationException
+
+raise BusinessValidationException("Cannot reactivate a discontinued product")
+```
+
+To add a brand-new business error type, add a subclass of `AppException` in
+`app/exceptions/custom_exceptions.py` (set `status_code` and `error_code`,
+call `super().__init__(message)`) — no changes to `handlers.py` are needed,
+since it already handles the whole `AppException` hierarchy via one
+registration (see that file's module docstring for why).
+
+To force a *real* 500 for testing (e.g. to see it land on the dashboard)
+without touching the test route, temporarily raise any plain exception
+(`RuntimeError`, `ValueError`, etc.) from inside a route or service function
+— anything that isn't a subclass of `AppException` falls through to
+`global_exception_handler`.
 
 ---
 
