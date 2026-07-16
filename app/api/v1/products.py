@@ -48,7 +48,7 @@ never needs a `try/except` for this — that's the entire point of the
 global exception handler pattern from Step 7.
 """
 
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, Depends, File, Path, UploadFile, status
 
 from app.api.dependencies import get_product_service
 from app.schemas.common import APIResponse, PaginatedResponse
@@ -180,6 +180,42 @@ async def update_product(
     """
     product = await service.update_product(product_id, payload)
     return success_response(data=ProductResponse.model_validate(product), message="Product updated successfully")
+
+
+@router.post(
+    "/{product_id}/image",
+    response_model=APIResponse[ProductResponse],
+    status_code=status.HTTP_200_OK,
+    summary="Upload (or replace) a product's image",
+)
+async def upload_product_image(
+    product_id: int = Path(..., ge=1, description="The product's numeric ID"),
+    file: UploadFile = File(..., description="Image file (jpeg/png/webp, max 5 MB)"),
+    service: ProductService = Depends(get_product_service),
+) -> APIResponse[ProductResponse]:
+    """
+    `POST /products/{id}/image` — `multipart/form-data` with a single `file` field.
+
+    Deliberately a separate endpoint from `PUT /products/{id}`, not a field
+    bundled into that JSON body: `PUT`'s payload is (and stays) a clean,
+    fully-typed `ProductUpdateRequest` — mixing binary file upload into that
+    would force it into `multipart/form-data` too, losing FastAPI's
+    automatic JSON schema validation for every other field. A dedicated
+    sub-resource route is the conventional REST shape for "upload a file
+    attached to resource X" (see e.g. GitHub's own API for repo/user avatars).
+
+    `file.read()` loads the whole upload into memory before validating
+    size — acceptable here because `MAX_IMAGE_SIZE_BYTES` (5 MB) bounds how
+    much memory a single request can ever consume; a much larger limit
+    would call for streaming validation instead.
+    """
+    content = await file.read()
+    product = await service.upload_product_image(
+        product_id=product_id,
+        content=content,
+        content_type=file.content_type,
+    )
+    return success_response(data=ProductResponse.model_validate(product), message="Product image uploaded successfully")
 
 
 @router.delete(

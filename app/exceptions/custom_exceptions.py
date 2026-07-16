@@ -83,6 +83,41 @@ class DuplicateSKUException(AppException):
         super().__init__(f"A product with SKU '{sku}' already exists")
 
 
+class InvalidImageException(AppException):
+    """
+    Raised when an uploaded product image fails validation: an unsupported
+    content type, or a file larger than `MAX_IMAGE_SIZE_BYTES`.
+
+    400 Bad Request: like `BusinessValidationException`, this is a rule
+    Pydantic can't express (the upload endpoint receives raw multipart
+    bytes, not a JSON body it could validate declaratively), but it's still
+    "the request itself is malformed", not a conflict with server state.
+    """
+
+    status_code = 400
+    error_code = "INVALID_IMAGE"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class ImageStorageUnavailableException(AppException):
+    """
+    Raised when the image upload endpoint is called but no bucket is
+    configured (`S3_ENABLED=false`, the default — see core/config.py).
+
+    503 Service Unavailable: the request itself is fine, but a required
+    downstream dependency isn't configured/reachable in this environment —
+    distinct from a 500, which would imply an application bug.
+    """
+
+    status_code = 503
+    error_code = "IMAGE_STORAGE_UNAVAILABLE"
+
+    def __init__(self) -> None:
+        super().__init__("Image storage is not configured on this server")
+
+
 class BusinessValidationException(AppException):
     """
     Raised for business-rule violations that Pydantic's schema-level

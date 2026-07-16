@@ -73,3 +73,14 @@ MAX_PAGE_SIZE = 100  # Hard ceiling — prevents a client from requesting page_s
 
 # --- API versioning ------------------------------------------------------
 API_V1_PREFIX = "/api/v1"
+
+# --- Product image uploads -------------------------------------------------
+# A dict (not a set) so the service layer can look up the right file
+# extension for the object key directly from the validated content type,
+# rather than trusting a client-supplied filename's extension.
+ALLOWED_IMAGE_CONTENT_TYPES: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB

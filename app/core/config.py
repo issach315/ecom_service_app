@@ -90,6 +90,30 @@ class Settings(BaseSettings):
     cache_product_ttl_seconds: int = 300  # Single-product cache entries: 5 minutes.
     cache_list_ttl_seconds: int = 60  # List/search pages: shorter, since they're cheaper to get "slightly stale" wrong on.
 
+    # --- S3-compatible object storage (Railway Bucket) ---------------------
+    # Same kill-switch pattern as `cache_enabled`: `s3_enabled=False` (the
+    # default) means the app boots and runs fine with zero bucket
+    # configuration — every endpoint except image upload works normally, and
+    # image upload fails clean with a 503 (ImageStorageUnavailableException)
+    # instead of the app crashing on startup for lack of credentials.
+    s3_enabled: bool = False
+    s3_endpoint_url: str = ""
+    s3_access_key_id: str = ""
+    # SecretStr for the same reason as `mysql_password` above — never let
+    # this print in a log line or traceback by accident.
+    s3_secret_access_key: SecretStr = SecretStr("")
+    s3_bucket_name: str = ""
+    # Railway Buckets (and most S3-compatible providers outside real AWS)
+    # don't use AWS regions meaningfully, but boto3's client still requires
+    # *some* region_name to be set, so "auto" is a safe, conventional default.
+    s3_region: str = "auto"
+    # The base URL clients use to actually fetch an uploaded image (e.g.
+    # Railway's public bucket domain). Deliberately separate from
+    # `s3_endpoint_url`: the endpoint the app's boto3 client talks to for
+    # PutObject/DeleteObject calls is often a different (sometimes
+    # internal-only) URL than the one a browser uses to GET the object back.
+    s3_public_url_base: str = ""
+
     # --- CORS --------------------------------------------------------------
     # A comma-separated string in .env (e.g. "http://localhost:3000,http://localhost:5173"),
     # parsed into a list by the computed field below.

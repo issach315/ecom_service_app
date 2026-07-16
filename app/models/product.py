@@ -116,6 +116,14 @@ class Product(Base, TimestampMixin):
     # ("when was this discontinued?") without any extra column.
     deleted_at: Mapped[datetime | None] = mapped_column(MySQLDateTime(fsp=6), nullable=True, default=None)
 
+    # The public URL of this product's image in the configured S3-compatible
+    # bucket (Railway Bucket). NULL until an image is uploaded via
+    # `POST /products/{id}/image`. We store only the URL, never the image
+    # bytes themselves — the bucket is the source of truth for file content,
+    # MySQL just points at it. String(500) comfortably fits any real bucket
+    # URL (path-style or virtual-hosted-style), with headroom to spare.
+    image_url: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
+
     def __repr__(self) -> str:
         """
         Developer-facing representation, shown in logs/debuggers/REPL.

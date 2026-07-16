@@ -257,6 +257,84 @@ class TestDeleteProduct:
         assert second_delete.status_code == 404
 
 
+class TestUploadProductImage:
+    """
+    Exercises `POST /products/{id}/image` against the `FakeImageStorage`
+    double (see conftest.py's `image_storage` fixture) — no real bucket
+    involved, but the full route -> service -> ImageStorage-interface
+    contract is still exercised end to end.
+    """
+
+    async def test_upload_image_returns_200_with_url(self, client: AsyncClient, image_storage) -> None:
+        created = (await client.post("/api/v1/products", json=_create_payload(sku="IMG-1"))).json()["data"]
+        assert created["image_url"] is None
+
+        response = await client.post(
+            f"/api/v1/products/{created['id']}/image",
+            files={"file": ("photo.jpg", b"fake-jpeg-bytes", "image/jpeg")},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["message"] == "Product image uploaded successfully"
+        assert body["data"]["image_url"] is not None
+        # The uploaded bytes really reached the storage layer, under a key
+        # namespaced by this product's ID (see ProductService.upload_product_image).
+        (key, content), = image_storage.uploaded.items()
+        assert key.startswith(f"products/{created['id']}/")
+        assert content == b"fake-jpeg-bytes"
+
+    async def test_replacing_image_deletes_the_old_one(self, client: AsyncClient, image_storage) -> None:
+        created = (await client.post("/api/v1/products", json=_create_payload(sku="IMG-2"))).json()["data"]
+
+        first = await client.post(
+            f"/api/v1/products/{created['id']}/image",
+            files={"file": ("first.png", b"first-bytes", "image/png")},
+        )
+        first_url = first.json()["data"]["image_url"]
+
+        second = await client.post(
+            f"/api/v1/products/{created['id']}/image",
+            files={"file": ("second.png", b"second-bytes", "image/png")},
+        )
+
+        assert second.status_code == 200
+        assert second.json()["data"]["image_url"] != first_url
+        assert first_url in image_storage.deleted_urls
+
+    async def test_upload_unsupported_content_type_returns_400(self, client: AsyncClient) -> None:
+        created = (await client.post("/api/v1/products", json=_create_payload(sku="IMG-3"))).json()["data"]
+
+        response = await client.post(
+            f"/api/v1/products/{created['id']}/image",
+            files={"file": ("doc.pdf", b"%PDF-1.4", "application/pdf")},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["error_code"] == "INVALID_IMAGE"
+
+    async def test_upload_oversized_file_returns_400(self, client: AsyncClient) -> None:
+        created = (await client.post("/api/v1/products", json=_create_payload(sku="IMG-4"))).json()["data"]
+        oversized = b"0" * (5 * 1024 * 1024 + 1)  # one byte over MAX_IMAGE_SIZE_BYTES
+
+        response = await client.post(
+            f"/api/v1/products/{created['id']}/image",
+            files={"file": ("big.jpg", oversized, "image/jpeg")},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["error_code"] == "INVALID_IMAGE"
+
+    async def test_upload_to_nonexistent_product_returns_404(self, client: AsyncClient) -> None:
+        response = await client.post(
+            "/api/v1/products/999999/image",
+            files={"file": ("photo.jpg", b"fake-jpeg-bytes", "image/jpeg")},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["error_code"] == "PRODUCT_NOT_FOUND"
+
+
 class TestHealthCheck:
     async def test_health_check_returns_ok(self, client: AsyncClient) -> None:
         response = await client.get("/health")

@@ -45,6 +45,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.api.dependencies import get_image_storage
 from app.core.cache import get_redis
 from app.core.config import get_settings
 from app.core.database import get_db
@@ -128,8 +129,40 @@ async def db_session(test_engine: AsyncEngine) -> AsyncGenerator[AsyncSession, N
     await connection.close()
 
 
+class FakeImageStorage:
+    """
+    Test double for `ImageStorage` (app/repositories/image_storage.py) —
+    records uploads/deletes in an in-memory dict/list, touches no real
+    network or bucket. Mirrors why `get_redis` is overridden to `None`
+    below: the test suite must stay fast and deterministic regardless of
+    whether a real S3-compatible bucket is configured (`S3_ENABLED` in
+    the environment running these tests).
+
+    Unlike the Redis override, this fake still DOES something (rather than
+    resolving to `None`) so tests can exercise and assert on the full
+    upload success path, not just the "storage unavailable" 503 path.
+    """
+
+    def __init__(self) -> None:
+        self.uploaded: dict[str, bytes] = {}
+        self.deleted_urls: list[str] = []
+
+    async def upload(self, key: str, content: bytes, content_type: str) -> str:
+        self.uploaded[key] = content
+        return f"https://fake-bucket.test/{key}"
+
+    async def delete_by_url(self, url: str) -> None:
+        self.deleted_urls.append(url)
+
+
+@pytest.fixture
+def image_storage() -> FakeImageStorage:
+    """Function-scoped fake, shared with whichever `client` fixture a test also requests (see the `client` fixture below)."""
+    return FakeImageStorage()
+
+
 @pytest_asyncio.fixture
-async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
+async def client(db_session: AsyncSession, image_storage: FakeImageStorage) -> AsyncGenerator[AsyncClient, None]:
     """
     An `httpx.AsyncClient` that sends requests directly into our FastAPI
     app in-process (via `ASGITransport` — no real network socket, no real
@@ -161,6 +194,15 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
         return None
 
     app.dependency_overrides[get_redis] = _override_get_redis
+
+    # Same idea for image storage: every route that resolves a
+    # `ProductService` gets this test's `FakeImageStorage` instead of a real
+    # boto3-backed `ImageStorage`, regardless of `S3_ENABLED` in the
+    # environment running these tests.
+    async def _override_get_image_storage() -> FakeImageStorage:
+        return image_storage
+
+    app.dependency_overrides[get_image_storage] = _override_get_image_storage
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:

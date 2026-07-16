@@ -22,13 +22,18 @@ business rules with HTTP concerns. Centralizing that here means:
     global exception handlers from Step 7.
 """
 
-from app.core.constants import ProductStatus
+from uuid import uuid4
+
+from app.core.constants import ALLOWED_IMAGE_CONTENT_TYPES, MAX_IMAGE_SIZE_BYTES, ProductStatus
 from app.exceptions.custom_exceptions import (
     BusinessValidationException,
     DuplicateSKUException,
+    ImageStorageUnavailableException,
+    InvalidImageException,
     ProductNotFoundException,
 )
 from app.models.product import Product
+from app.repositories.image_storage import ImageStorage
 from app.repositories.product_cache import ProductCache
 from app.repositories.product_repository import ProductRepository
 from app.schemas.product_request import ProductCreateRequest, ProductFilterParams, ProductUpdateRequest
@@ -49,7 +54,12 @@ class ProductService:
     (`get_by_sku`, `list_products`) instead.
     """
 
-    def __init__(self, repository: ProductRepository, cache: ProductCache | None = None) -> None:
+    def __init__(
+        self,
+        repository: ProductRepository,
+        cache: ProductCache | None = None,
+        image_storage: ImageStorage | None = None,
+    ) -> None:
         self.repository = repository
         # `cache` is optional (None when CACHE_ENABLED=false, or in tests —
         # see api/dependencies.get_product_cache): every cache-aware method
@@ -57,6 +67,12 @@ class ProductService:
         # `self.repository` unchanged when it's absent, so this class works
         # identically with or without Redis.
         self.cache = cache
+        # `image_storage` is optional the same way (None when S3_ENABLED=false,
+        # or in tests — see api/dependencies.get_image_storage). Unlike the
+        # cache, there's no fallback behavior for it: `upload_product_image`
+        # raises `ImageStorageUnavailableException` when it's absent, since
+        # there's no meaningful way to "degrade" an upload request.
+        self.image_storage = image_storage
 
     async def create_product(self, payload: ProductCreateRequest) -> Product:
         """
@@ -247,6 +263,61 @@ class ProductService:
         if self.cache is not None:
             await self.cache.invalidate_product(product_id)
             await self.cache.bump_list_version()
+
+        return product
+
+    async def upload_product_image(
+        self,
+        product_id: int,
+        content: bytes,
+        content_type: str | None,
+    ) -> Product:
+        """
+        Upload a new image for an existing product, replacing any previous
+        one.
+
+        Validation order matters: we check the file itself (type, size)
+        BEFORE touching the database or the bucket, so a bad upload never
+        costs a wasted round-trip to either. Only after that do we confirm
+        the product exists — cheapest, most certain rejections first.
+        """
+        if self.image_storage is None:
+            raise ImageStorageUnavailableException()
+
+        if content_type not in ALLOWED_IMAGE_CONTENT_TYPES:
+            raise InvalidImageException(
+                f"Unsupported image type '{content_type}'. "
+                f"Allowed types: {', '.join(sorted(ALLOWED_IMAGE_CONTENT_TYPES))}"
+            )
+        if len(content) > MAX_IMAGE_SIZE_BYTES:
+            raise InvalidImageException(f"Image exceeds the maximum allowed size of {MAX_IMAGE_SIZE_BYTES // (1024 * 1024)} MB")
+
+        # `_get_tracked_product`, not `get_product`: about to mutate and
+        # flush, so this must be the live, session-tracked row — see
+        # `update_product`'s docstring for why.
+        product = await self._get_tracked_product(product_id)
+        previous_image_url = product.image_url
+
+        # A random key (not the client-supplied filename) avoids collisions
+        # between two uploads for the same product and sidesteps any need
+        # to sanitize an arbitrary client-provided string into a safe S3 key.
+        extension = ALLOWED_IMAGE_CONTENT_TYPES[content_type]
+        key = f"products/{product_id}/{uuid4().hex}{extension}"
+
+        product.image_url = await self.image_storage.upload(key, content, content_type)
+        product = await self.repository.update(product)
+        await self.repository.commit()
+        await self.repository.refresh(product)
+
+        if self.cache is not None:
+            await self.cache.invalidate_product(product_id)
+            await self.cache.bump_list_version()
+
+        # Clean up the old object only AFTER the new image is committed and
+        # live — if this fails, the product already has a working image;
+        # only an unused old object lingers in the bucket (see ImageStorage.delete_by_url).
+        if previous_image_url is not None:
+            await self.image_storage.delete_by_url(previous_image_url)
 
         return product
 
