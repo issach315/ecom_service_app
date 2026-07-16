@@ -39,12 +39,15 @@ dependencies are not "called fresh every time they're referenced," they're
 "called once per request, per unique dependency."
 """
 
+from botocore.client import BaseClient
 from fastapi import Depends
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.cache import get_redis
 from app.core.database import get_db
+from app.core.storage import get_s3_client
+from app.repositories.image_storage import ImageStorage
 from app.repositories.product_cache import ProductCache
 from app.repositories.product_repository import ProductRepository
 from app.services.product_service import ProductService
@@ -67,9 +70,22 @@ def get_product_cache(redis_client: Redis | None = Depends(get_redis)) -> Produc
     return ProductCache(redis_client)
 
 
+def get_image_storage(client: BaseClient | None = Depends(get_s3_client)) -> ImageStorage | None:
+    """
+    Build an `ImageStorage` bound to the shared boto3 client, or `None` when
+    `client` itself is `None` — i.e. bucket storage is disabled
+    (`S3_ENABLED=false`) or the dependency has been overridden (tests).
+    `ProductService.upload_product_image` raises a clean 503 when this is `None`.
+    """
+    if client is None:
+        return None
+    return ImageStorage(client)
+
+
 def get_product_service(
     repository: ProductRepository = Depends(get_product_repository),
     cache: ProductCache | None = Depends(get_product_cache),
+    image_storage: ImageStorage | None = Depends(get_image_storage),
 ) -> ProductService:
-    """Build a `ProductService` bound to this request's repository and (optional) cache."""
-    return ProductService(repository, cache)
+    """Build a `ProductService` bound to this request's repository and (optional) cache/image storage."""
+    return ProductService(repository, cache, image_storage)

@@ -6,9 +6,11 @@ requires-python = ">=3.13"
 dependencies = [
     "aiomysql>=0.3.2",
     "alembic>=1.18.5",
+    "boto3>=1.43.49",
     "fastapi>=0.139.0",
     "pydantic-settings>=2.14.2",
     "pymysql>=1.2.0",
+    "python-multipart>=0.0.32",
     "redis>=5.0.0",
     "sqlalchemy[asyncio]>=2.0.51",
     "uvicorn[standard]>=0.51.0",

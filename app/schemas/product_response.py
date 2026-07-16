@@ -52,5 +52,6 @@ class ProductResponse(BaseModel):
     price: Decimal
     quantity: int
     status: ProductStatus
+    image_url: str | None
     created_at: datetime
     updated_at: datetime

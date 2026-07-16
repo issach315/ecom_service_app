@@ -31,6 +31,7 @@ through to the generic 500 handler.
 
 import logging
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -151,6 +152,30 @@ async def integrity_error_handler(request: Request, exc: IntegrityError) -> JSON
     )
 
 
+async def storage_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """
+    Handles failures talking to the S3-compatible bucket (Railway Bucket):
+    `ClientError` (the bucket rejected the request — bad credentials, bucket
+    doesn't exist, etc.) and `BotoCoreError` (connection-level failures —
+    unreachable endpoint, timeout). Registered for both, same as
+    `integrity_error_handler` is split out from the general SQLAlchemy
+    handler below: a bucket outage is a distinct, expected-in-production
+    failure mode, not a bug in this application.
+
+    502 Bad Gateway: this app is acting as a client to an upstream service
+    (the bucket) that failed — the correct status for "a dependency this
+    server relies on didn't respond correctly", as opposed to 500 (this
+    server itself is broken).
+    """
+    logger.exception("Object storage error on %s", request.url.path)
+    return _build_error_response(
+        request=request,
+        message="The image storage service is temporarily unavailable. Please try again later.",
+        error_code="IMAGE_STORAGE_ERROR",
+        status_code=status.HTTP_502_BAD_GATEWAY,
+    )
+
+
 async def database_exception_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
     """
     Catch-all for any other database error: connection dropped mid-query,
@@ -207,5 +232,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(AppException, app_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(IntegrityError, integrity_error_handler)
+    app.add_exception_handler(ClientError, storage_exception_handler)
+    app.add_exception_handler(BotoCoreError, storage_exception_handler)
     app.add_exception_handler(SQLAlchemyError, database_exception_handler)
     app.add_exception_handler(Exception, global_exception_handler)
