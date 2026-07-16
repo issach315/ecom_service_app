@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.dashboard import router as dashboard_router
 from app.api.v1.products import router as products_router
 from app.core.cache import close_redis
 from app.core.config import get_settings
@@ -111,6 +112,15 @@ def create_app() -> FastAPI:
     # resource live at" owned by the router itself. Final route:
     # /api/v1/products.
     app.include_router(products_router, prefix=settings.api_v1_prefix)
+
+    # Unversioned, unprefixed: an internal operational page (/dashboard,
+    # /dashboard/stream), not part of the api_v1_prefix JSON API contract —
+    # see api/dashboard.py's module docstring.
+    app.include_router(dashboard_router)
+
+    @app.get("/__temp_test_boom__", include_in_schema=False)
+    async def _temp_test_boom() -> None:
+        raise RuntimeError("temporary verification error - safe to ignore")
 
     @app.get("/health", tags=["Health"], summary="Liveness/readiness probe")
     async def health_check() -> dict[str, str]:

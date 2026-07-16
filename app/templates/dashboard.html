@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Error Log Dashboard</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #c9d1d9;
+    --muted: #8b949e;
+    --red: #f85149;
+    --red-bg: rgba(248, 81, 73, 0.12);
+    --green: #3fb950;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 {
+    font-size: 16px;
+    margin: 0;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.live { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.down { background: var(--red); box-shadow: 0 0 6px var(--red); }
+  main { padding: 16px 24px; }
+  .empty {
+    color: var(--muted);
+    padding: 40px 0;
+    text-align: center;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  thead th {
+    text-align: left;
+    color: var(--muted);
+    font-weight: 500;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+  }
+  tbody td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  tbody tr.flash { animation: flash 1.6s ease-out; }
+  @keyframes flash {
+    from { background: var(--red-bg); }
+    to { background: transparent; }
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--red-bg);
+    color: var(--red);
+  }
+  .method {
+    color: var(--muted);
+  }
+  .path {
+    color: var(--text);
+  }
+  .msg {
+    color: var(--muted);
+    max-width: 480px;
+    overflow-wrap: anywhere;
+  }
+  .time {
+    color: var(--muted);
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Error Log Dashboard</h1>
+  <div class="status">
+    <span class="dot" id="status-dot"></span>
+    <span id="status-text">Connecting…</span>
+  </div>
+</header>
+<main>
+  {% if error_logs %}
+  <table id="log-table">
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Method</th>
+        <th>Status</th>
+        <th>Error Code</th>
+        <th>Path</th>
+        <th>Message</th>
+      </tr>
+    </thead>
+    <tbody id="log-body">
+      {% for log in error_logs %}
+      <tr>
+        <td class="time">{{ log.created_at.isoformat() }}</td>
+        <td class="method">{{ log.method }}</td>
+        <td><span class="badge">{{ log.status_code }}</span></td>
+        <td>{{ log.error_code }}</td>
+        <td class="path">{{ log.path }}</td>
+        <td class="msg">{{ log.message }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <table id="log-table" style="display: none;">
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Method</th>
+        <th>Status</th>
+        <th>Error Code</th>
+        <th>Path</th>
+        <th>Message</th>
+      </tr>
+    </thead>
+    <tbody id="log-body"></tbody>
+  </table>
+  <div class="empty" id="empty-state">No errors recorded yet.</div>
+  {% endif %}
+</main>
+<script>
+  const MAX_ROWS = 200;
+  const dot = document.getElementById("status-dot");
+  const statusText = document.getElementById("status-text");
+  const table = document.getElementById("log-table");
+  const body = document.getElementById("log-body");
+  const emptyState = document.getElementById("empty-state");
+
+  function escapeHtml(value) {
+    const div = document.createElement("div");
+    div.textContent = value ?? "";
+    return div.innerHTML;
+  }
+
+  function prependRow(entry) {
+    if (emptyState) emptyState.style.display = "none";
+    table.style.display = "";
+
+    const row = document.createElement("tr");
+    row.className = "flash";
+    row.innerHTML = `
+      <td class="time">${escapeHtml(entry.created_at)}</td>
+      <td class="method">${escapeHtml(entry.method)}</td>
+      <td><span class="badge">${escapeHtml(entry.status_code)}</span></td>
+      <td>${escapeHtml(entry.error_code)}</td>
+      <td class="path">${escapeHtml(entry.path)}</td>
+      <td class="msg">${escapeHtml(entry.message)}</td>
+    `;
+    body.prepend(row);
+
+    while (body.children.length > MAX_ROWS) {
+      body.removeChild(body.lastChild);
+    }
+  }
+
+  function connect() {
+    const source = new EventSource("/dashboard/stream");
+
+    source.onopen = () => {
+      dot.className = "dot live";
+      statusText.textContent = "Live";
+    };
+
+    source.onmessage = (event) => {
+      try {
+        prependRow(JSON.parse(event.data));
+      } catch (err) {
+        console.error("Failed to parse SSE event", err);
+      }
+    };
+
+    source.onerror = () => {
+      dot.className = "dot down";
+      statusText.textContent = "Reconnecting…";
+      // EventSource auto-reconnects on its own; nothing else to do here.
+    };
+  }
+
+  connect();
+</script>
+</body>
+</html>
